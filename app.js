@@ -88,17 +88,26 @@
       var c = conns[cid];
       if (c && c.open) { try { c.send(msg); } catch (e) {} }
     }
+    function numbered() { return Object.keys(S.players).filter(function (c) { return S.players[c].number; }); }
+    function waiting() { return Object.keys(S.players).filter(function (c) { return S.players[c].waiting; }); }
     function messageFor(cid) {
       var p = S.players[cid];
-      var total = Object.keys(S.players).length;
       if (S.phase === 'lobby') {
+        var total = Object.keys(S.players).length;
         return p ? { type: 'lobby', round: S.round, count: total, name: p.name } : { type: 'lobby', round: S.round, count: total };
       }
-      if (p) return { type: 'ticket', round: S.round, number: p.number, total: total, name: p.name };
+      if (p && p.number) return { type: 'ticket', round: S.round, number: p.number, total: numbered().length, name: p.name };
+      if (p && p.waiting) return { type: 'waiting', count: waiting().length, from: numbered().length + 1 };
       return { type: 'late' };
     }
-    function broadcastLobby() {
+    function broadcast() {
       Object.keys(conns).forEach(function (cid) { if (S.players[cid]) send(cid, messageFor(cid)); });
+    }
+    function addPlayer(cid, name, offline) {
+      var p = { name: name, joined: Date.now() };
+      if (offline) p.offline = true;
+      if (S.phase === 'drawn') p.waiting = true;
+      S.players[cid] = p;
     }
 
     function onConn(conn) {
@@ -112,31 +121,25 @@
           conns[cid] = conn;
           var name = String(msg.name || '').trim().slice(0, 24);
           var pl = S.players[cid];
-          if (S.phase === 'drawn' && pl && !pl.revealed && Array.isArray(msg.revealed) && msg.revealed.indexOf(S.round) >= 0) {
-            pl.revealed = true; lastRevealed = cid; persist();
+          if (S.phase === 'drawn' && pl && pl.number && !pl.revealed && Array.isArray(msg.revealed) && msg.revealed.indexOf(S.round) >= 0) {
+            pl.revealed = true; lastRevealed = cid;
           }
-          if (S.phase === 'lobby' && name) {
-            if (!S.players[cid]) S.players[cid] = { name: name, joined: Date.now() };
-            else S.players[cid].name = name;
-            persist();
-            render();
-            broadcastLobby();
-          } else {
-            send(cid, messageFor(cid));
+          if (name) {
+            if (!pl) { addPlayer(cid, name, false); persist(); render(); broadcast(); return; }
+            if (pl.name !== name) { pl.name = name; persist(); render(); broadcast(); return; }
           }
+          persist();
+          send(cid, messageFor(cid));
           render();
         } else if (msg.type === 'ping') {
           try { conn.send({ type: 'pong' }); } catch (e) {}
-        } else if (msg.type === 'reveal' && cid && S.players[cid] && S.phase === 'drawn') {
+        } else if (msg.type === 'reveal' && cid && S.players[cid] && S.players[cid].number && S.phase === 'drawn') {
           if (!S.players[cid].revealed) {
             S.players[cid].revealed = true;
             lastRevealed = cid;
             persist();
             render();
           }
-        } else if (msg.type === 'leave' && cid && S.phase === 'lobby') {
-          delete S.players[cid];
-          persist(); render(); broadcastLobby();
         }
       });
       conn.on('close', function () {
@@ -145,28 +148,42 @@
       conn.on('error', function () {});
     }
 
-    function draw() {
-      var ids = Object.keys(S.players);
-      if (!ids.length) return;
-      var nums = ids.map(function (_, i) { return i + 1; });
+    // Give the numbers from+1 … from+ids.length to ids in random order.
+    function assign(ids, from) {
+      var nums = ids.map(function (_, i) { return from + i + 1; });
       for (var i = nums.length - 1; i > 0; i--) {
         var j = randInt(i + 1), t = nums[i]; nums[i] = nums[j]; nums[j] = t;
       }
-      ids.forEach(function (cid, i) { S.players[cid].number = nums[i]; S.players[cid].revealed = false; });
+      ids.forEach(function (cid, i) {
+        var p = S.players[cid];
+        p.number = nums[i];
+        p.revealed = !!p.offline; // offline players have no phone: show them right away
+        delete p.waiting;
+      });
+    }
+    function draw() {
+      var ids = Object.keys(S.players);
+      if (!ids.length) return;
+      assign(ids, 0);
       S.phase = 'drawn';
       S.showAll = false;
-      persist();
-      ids.forEach(function (cid) { send(cid, messageFor(cid)); });
-      render();
+      persist(); broadcast(); render();
+    }
+    function extraDraw() {
+      var ids = waiting();
+      if (!ids.length) return;
+      assign(ids, numbered().length);
+      persist(); broadcast(); render();
     }
     function newRound() {
       S.round++;
       S.phase = 'lobby';
       S.showAll = false;
-      Object.keys(S.players).forEach(function (cid) { delete S.players[cid].number; delete S.players[cid].revealed; });
-      persist();
-      Object.keys(conns).forEach(function (cid) { send(cid, messageFor(cid)); });
-      render();
+      Object.keys(S.players).forEach(function (cid) {
+        var p = S.players[cid];
+        delete p.number; delete p.revealed; delete p.waiting;
+      });
+      persist(); broadcast(); render();
     }
     function newRoom() {
       if (!confirm('Start a brand new room? Everyone has to scan the new QR code.')) return;
@@ -180,7 +197,17 @@
     function kick(cid) {
       send(cid, { type: 'kicked' });
       delete S.players[cid];
-      persist(); render(); broadcastLobby();
+      persist(); render(); broadcast();
+    }
+    function addOffline() {
+      var inp = document.getElementById('offname');
+      var name = inp.value.trim().slice(0, 24);
+      if (!name) { inp.focus(); return; }
+      addPlayer('off-' + randId(10), name, true);
+      inp.value = '';
+      persist(); render(); broadcast();
+      var again = document.getElementById('offname');
+      if (again) again.focus();
     }
 
     function qrSvg(text) {
@@ -190,7 +217,22 @@
       return qr.createSvgTag({ cellSize: 8, margin: 2, scalable: true });
     }
 
+    function nameHtml(p) { return esc(p.name) + (p.offline ? ' <span title="No phone">📵</span>' : ''); }
+    function playerChip(cid) {
+      var p = S.players[cid];
+      var dot = p.offline ? '' : '<span class="dot' + (conns[cid] ? '' : ' off') + '"></span>';
+      return '<li><span>' + dot + nameHtml(p) + '</span>' +
+        '<button class="x" data-kick="' + esc(cid) + '" title="Remove">×</button></li>';
+    }
+    var offlineForm =
+      '<form class="row addoff" id="offform"><input id="offname" maxlength="24" placeholder="Name of someone without a phone">' +
+      '<button class="secondary" type="submit">Add offline player</button></form>';
+
     function render() {
+      // keep what the host is typing in the offline-player box across re-renders
+      var oldInp = document.getElementById('offname');
+      var typed = oldInp ? oldInp.value : '', hadFocus = oldInp && document.activeElement === oldInp;
+
       var ids = Object.keys(S.players).sort(function (a, b) { return S.players[a].joined - S.players[b].joined; });
       var url = joinUrl();
       var left =
@@ -202,35 +244,49 @@
           '<h1>Scan to join the raffle</h1>' +
           '<div class="row" style="margin:16px 0"><span class="count">' + ids.length + '</span>' +
           '<span class="muted" style="font-size:22px">player' + (ids.length === 1 ? '' : 's') + ' in' + (S.round > 1 ? ' · round ' + S.round : '') + '</span></div>' +
-          '<ul class="players">' + ids.map(function (cid) {
-            var on = !!conns[cid];
-            return '<li><span><span class="dot' + (on ? '' : ' off') + '"></span>' + esc(S.players[cid].name) + '</span>' +
-              '<button class="x" data-kick="' + esc(cid) + '" title="Remove">×</button></li>';
-          }).join('') + '</ul>' +
+          '<ul class="players">' + ids.map(playerChip).join('') + '</ul>' +
+          offlineForm +
           '<div class="row"><button id="draw"' + (ids.length ? '' : ' disabled') + '>Start the raffle 🎟️</button>' +
           '<button class="secondary small" id="newroom">New room</button></div>';
       } else {
-        var byNum = ids.slice().sort(function (a, b) { return S.players[a].number - S.players[b].number; });
-        var revealed = ids.filter(function (cid) { return S.players[cid].revealed; }).length;
+        var num = numbered().sort(function (a, b) { return S.players[a].number - S.players[b].number; });
+        var wait = waiting().sort(function (a, b) { return S.players[a].joined - S.players[b].joined; });
+        var revealed = num.filter(function (cid) { return S.players[cid].revealed; }).length;
+        var lateBox = '';
+        if (wait.length) {
+          var from = num.length + 1, to = num.length + wait.length;
+          lateBox =
+            '<div class="late">' +
+            '<h2>Late joiners (' + wait.length + ')</h2>' +
+            '<ul class="players">' + wait.map(playerChip).join('') + '</ul>' +
+            '<button id="extra">Extra draw for latecomers: ' + (from === to ? '#' + from : '#' + from + '–' + to) + '</button>' +
+            '</div>';
+        }
         right =
           '<h1>The order</h1>' +
-          '<p class="muted" style="font-size:20px">' + revealed + ' / ' + ids.length + ' tickets revealed on phones</p>' +
-          '<ul class="order">' + byNum.map(function (cid) {
+          '<p class="muted" style="font-size:20px">' + revealed + ' / ' + num.length + ' revealed · latecomers: scan the code to get in the extra draw</p>' +
+          '<ul class="order">' + num.map(function (cid) {
             var p = S.players[cid], show = S.showAll || p.revealed;
             return '<li class="' + (show ? '' : 'hidden') + (cid === lastRevealed ? ' pop' : '') + '"><span class="n">' + p.number + '.</span>' +
-              '<span class="name">' + (show ? esc(p.name) : '? ? ?') + '</span></li>';
+              '<span class="name">' + (show ? nameHtml(p) : '? ? ?') + '</span></li>';
           }).join('') + '</ul>' +
+          lateBox +
+          offlineForm +
           '<div class="row">' +
-          (S.showAll || revealed === ids.length ? '' : '<button id="showall">Show everyone</button>') +
-          '<button class="secondary" id="again">New round (same players)</button>' +
+          (S.showAll || revealed === num.length ? '' : '<button id="showall">Show everyone</button>') +
+          '<button class="secondary" id="again">New round (everyone)</button>' +
           '<button class="secondary small" id="newroom">New room</button></div>';
       }
       app.innerHTML = '<div class="host">' + left + '<div>' + right + '</div></div>';
       lastRevealed = null;
 
+      var inp = document.getElementById('offname');
+      if (inp) { inp.value = typed; if (hadFocus) inp.focus(); }
       var b;
+      if ((b = document.getElementById('offform'))) b.onsubmit = function (e) { e.preventDefault(); addOffline(); };
       if ((b = document.getElementById('draw'))) b.onclick = draw;
-      if ((b = document.getElementById('again'))) b.onclick = function () { if (confirm('Draw a new round with the same players?')) newRound(); };
+      if ((b = document.getElementById('extra'))) b.onclick = extraDraw;
+      if ((b = document.getElementById('again'))) b.onclick = function () { if (confirm('Draw a new round with everyone, latecomers included?')) newRound(); };
       if ((b = document.getElementById('showall'))) b.onclick = function () { S.showAll = true; persist(); render(); };
       if ((b = document.getElementById('newroom'))) b.onclick = newRoom;
       Array.prototype.forEach.call(document.querySelectorAll('[data-kick]'), function (el) {
@@ -370,6 +426,12 @@
           '<div class="big">' + v.number + '</div><div style="color:#666;font-size:18px">of ' + v.total + '</div></div>' +
           '</div></div>' +
           (v.round > 1 ? '<p class="muted">Round ' + v.round + '</p>' : '');
+      } else if (v.type === 'waiting') {
+        html =
+          '<h1>You\'re on the late list, ' + esc(name) + '</h1>' +
+          '<div class="spinner"></div>' +
+          '<p class="muted" style="font-size:20px">The main draw already happened.<br>' +
+          'Latecomers get the numbers from <b>' + v.from + '</b> up.<br>' + v.count + ' waiting for the extra draw…</p>';
       } else if (v.type === 'late') {
         html = '<h1>Too late 😅</h1><p class="muted">The draw already happened. Ask the host to start a new round.</p>';
       } else if (v.type === 'closed') {

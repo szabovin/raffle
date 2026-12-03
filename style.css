@@ -66,3 +66,9 @@ input {
 
 .status { position: fixed; bottom: 10px; right: 12px; font-size: 13px; color: #a9acd6; }
 .status.bad { color: #ff8a8a; }
+
+.addoff { margin: 0 0 20px; flex-wrap: nowrap; }
+.addoff input { font-size: 18px; padding: 10px 14px; flex: 1; min-width: 0; }
+.addoff button { font-size: 17px; padding: 10px 16px; white-space: nowrap; }
+.late { border: 2px dashed #ffcc33; border-radius: 16px; padding: 16px; margin: 0 0 20px; }
+.late .players { margin-bottom: 14px; }
